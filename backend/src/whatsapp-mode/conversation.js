@@ -9,7 +9,7 @@ import { GOALS } from '../wizard/goals.js';
 import { launchCampaign, logAction } from '../actions/service.js';
 import { decideAlert } from '../rules/runner.js';
 import { analyzeImage } from '../wizard/media.js';
-import { sendText, sendButtons } from '../notify/whatsapp.js';
+import { sendText, sendButtons, hubBusinessFor, hubToolToken } from '../notify/whatsapp.js';
 import { enqueue } from '../jobs/queues.js';
 import { inr } from '../notify/format.js';
 
@@ -42,15 +42,24 @@ async function orgForNumber(waNumber) {
 
 const say = (org, to, text) => sendText(org.id, to, text);
 
-/** Entry point for every inbound WhatsApp message (webhooks/whatsapp.js). */
-export async function handleInbound({ from, type, text, buttonId, location, image }) {
-  await query('INSERT INTO wa_messages (wa_number, direction, body) VALUES ($1,$2,$3)', [from, 'in', JSON.stringify({ type, text, buttonId, location, image: image?.id })]);
-  const org = await orgForNumber(from);
+async function orgById(orgId) {
+  const { rows } = await query("SELECT * FROM orgs WHERE id = $1 AND type = 'business'", [orgId]);
+  return rows[0] || null;
+}
+
+/**
+ * Entry point for every inbound WhatsApp message: from our own webhook
+ * (webhooks/whatsapp.js, org found by the owner's number) or passed on by
+ * Loopdesk (hub/routes.js, orgId = the hub client it came for).
+ */
+export async function handleInbound({ from, type, text, buttonId, location, image, orgId = null }) {
+  await query('INSERT INTO wa_messages (org_id, wa_number, direction, body) VALUES ($1,$2,$3,$4)', [orgId, from, 'in', JSON.stringify({ type, text, buttonId, location, image: image?.id })]);
+  const org = orgId ? await orgById(orgId) : await orgForNumber(from);
   if (!org) {
-    await sendText(null, from, 'Namaste! Ye number abhi Wayne Ads se juda nahi hai. Wayne E Solutions team se contact karein.');
+    if (!orgId) await sendText(null, from, 'Namaste! Ye number abhi Wayne Ads se juda nahi hai. Wayne E Solutions team se contact karein.');
     return { unknown: true };
   }
-  await query('INSERT INTO wa_conversations (org_id, wa_number) VALUES ($1,$2) ON CONFLICT (wa_number) DO NOTHING', [org.id, from]);
+  await ensureConv(org.id, from);
   let conv = await getConv(from);
   const actor = { who: `whatsapp:${from}`, source: 'whatsapp' };
 
@@ -89,6 +98,16 @@ export async function handleInbound({ from, type, text, buttonId, location, imag
   return { handled: 'noop' };
 }
 
+/** One chat row per owner number; a number that moved to another client follows it. */
+async function ensureConv(orgId, from) {
+  await query(
+    `INSERT INTO wa_conversations (org_id, wa_number) VALUES ($1,$2)
+     ON CONFLICT (wa_number) DO UPDATE SET org_id = EXCLUDED.org_id,
+       state = CASE WHEN wa_conversations.org_id = EXCLUDED.org_id THEN wa_conversations.state ELSE 'idle' END,
+       draft_id = CASE WHEN wa_conversations.org_id = EXCLUDED.org_id THEN wa_conversations.draft_id ELSE NULL END`,
+    [orgId, from]);
+}
+
 async function defaultAdAccount(orgId) {
   const { rows } = await query("SELECT * FROM ad_accounts WHERE org_id = $1 AND status = 'active' ORDER BY id LIMIT 1", [orgId]);
   return rows[0] || null;
@@ -114,6 +133,56 @@ async function startFromBrief(org, from, text, actor) {
   await saveConv(from, { state: 'collecting', draft_id: draft.id, followups_asked: 0 });
   await enqueue('whatsapp', 'followup-timeout', { waNumber: from, draftId: draft.id }, { delay: FOLLOWUP_TIMEOUT_MS, jobId: `wa-timeout-${draft.id}` });
   return askNext(org, from, await getConv(from), draft.data);
+}
+
+let urlFetch = (u, i) => fetch(u, i);
+export function setUrlFetch(fn) { urlFetch = fn; } // tests
+
+/**
+ * Loopdesk: the owner approved a Google post / poster and said "iska ad banao".
+ * The ad starts from that post: its picture and words, the owner's budget if
+ * they gave one. We then ask what is still missing (lead type, location pin),
+ * show the preview, and nothing goes live without "Haan" (same as WhatsApp Mode).
+ *   p: { ownerPhone, text, headline?, offer?, imageUrl?, dailyBudget? }
+ */
+export async function startFromPost(orgId, p) {
+  const org = await orgById(orgId);
+  if (!org) throw Object.assign(new Error('Business not found'), { status: 404 });
+  const acc = await defaultAdAccount(org.id);
+  if (!acc) throw Object.assign(new Error('Ad account abhi setup nahi hua. Wayne team pehle Facebook ad account jodegi.'), { status: 409, code: 'no_ad_account' });
+  const from = String(p.ownerPhone).replace(/\D/g, '');
+  await ensureConv(org.id, from);
+  const t = getTemplate(acc.sector_template || 'other');
+  const text = String(p.text || '').trim().slice(0, 1500);
+  const headline = String(p.headline || '').trim().slice(0, 40);
+  const budget = Number(p.dailyBudget) > 0 ? Math.round(Number(p.dailyBudget)) : null;
+  const media = [];
+  if (p.imageUrl) {
+    try {
+      const r = await urlFetch(p.imageUrl);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const buffer = Buffer.from(await r.arrayBuffer());
+      const qa = await analyzeImage(buffer);
+      const up = await uploadMedia(acc, { type: 'image', base64: buffer.toString('base64') });
+      media.push({ type: 'image', ...qa, ...up, url: up.url || p.imageUrl, mimeType: r.headers.get('content-type') || 'image/png', source: 'loopdesk_post' });
+    } catch (e) { logger.error({ err: e.message }, 'post image for ad failed'); }
+  }
+  const data = {
+    sector: acc.sector_template || 'other', businessName: org.name, area: null, location: null,
+    offer: String(p.offer || headline || text.split('\n')[0] || '').slice(0, 200),
+    goal: t.defaultGoal, language: t.language,
+    dailyBudget: budget || t.recommendedDailyBudget, maxDailyBudget: budget,
+    media, _mediaSkipped: !media.length,
+    // The approved post's own words are the ad text (no new AI copy).
+    primaryTexts: text ? [text] : [], headlines: headline ? [headline] : [],
+    fromPost: true,
+  };
+  const draft = await createDraft(org.id, { adAccountId: acc.id, channel: 'whatsapp', data });
+  await logAction({ orgId: org.id, who: 'system:hub', source: 'system', what: 'ai_decision', after: { step: 'ad_from_loopdesk_post', draftId: draft.id, hasImage: !!media.length, budget } });
+  await saveConv(from, { state: 'collecting', draft_id: draft.id, followups_asked: 0 });
+  await enqueue('whatsapp', 'followup-timeout', { waNumber: from, draftId: draft.id }, { delay: FOLLOWUP_TIMEOUT_MS, jobId: `wa-timeout-${draft.id}` });
+  // The offer and picture are known; ask only the lead type and location.
+  return { draftId: draft.id, ...(await askNext(org, from, await getConv(from), draft.data)) };
 }
 
 /** Missing items in priority order (max 3 asked; else template default). */
@@ -165,7 +234,7 @@ async function collectAnswer(org, from, conv, msg, actor) {
 
 async function addImage(org, draft, image) {
   try {
-    const { buffer, mimeType } = await downloader(image.id);
+    const { buffer, mimeType } = await downloader(image.id, org);
     const qa = await analyzeImage(buffer);
     const { rows: [acc] } = await query('SELECT * FROM ad_accounts WHERE id = $1', [draft.ad_account_id]);
     const up = await uploadMedia(acc, { type: 'image', base64: buffer.toString('base64') });
@@ -176,8 +245,9 @@ async function addImage(org, draft, image) {
 /** Follow-up timeout: no answer -> template defaults, go to preview. */
 export async function followupTimeout({ waNumber, draftId }) {
   const conv = await getConv(waNumber);
-  if (!conv || conv.draft_id !== draftId || conv.state !== 'collecting') return;
-  const org = await orgForNumber(waNumber);
+  if (!conv || Number(conv.draft_id) !== Number(draftId) || conv.state !== 'collecting') return;
+  const org = (conv.org_id && await orgById(conv.org_id)) || await orgForNumber(waNumber);
+  if (!org) return;
   const { draft } = await getDraftContext(org.id, draftId);
   const t = getTemplate(draft.data.sector);
   await updateDraft(org.id, draftId, { offer: draft.data.offer || t.offerIdeas[0] || '', _goalConfirmed: true });
@@ -192,9 +262,11 @@ export async function sendPreview(org, from, draftId) {
     // No answer to the follow-up -> template default (spec).
     d = (await updateDraft(org.id, draftId, { offer: getTemplate(d.sector).offerIdeas[0] || 'Special offer' })).data;
   }
-  if (!d.primaryTexts?.length || d._regenerate) {
+  if (!d.primaryTexts?.length || d._regenerate || !d.headlines?.length) {
     const copy = await generateCopy({ sector: d.sector, offer: d.offer, language: d.language, businessName: d.businessName, area: d.area, goal: d.goal });
-    d = (await updateDraft(org.id, draftId, { primaryTexts: copy.primaryTexts.slice(0, 3), headlines: copy.headlines.slice(0, 3), _regenerate: false })).data;
+    // An ad made from the owner's approved post keeps the post's words (only a missing headline is written).
+    const keepText = d.fromPost && d.primaryTexts?.length && !d._regenerate;
+    d = (await updateDraft(org.id, draftId, { primaryTexts: keepText ? d.primaryTexts : copy.primaryTexts.slice(0, 3), headlines: d.headlines?.length && !d._regenerate ? d.headlines : copy.headlines.slice(0, 3), _regenerate: false })).data;
     await logAction({ orgId: org.id, who: 'ai', source: 'ai', what: 'ai_decision', after: { step: 'generate_copy', draftId, texts: d.primaryTexts } });
   }
   const v = await validate(org.id, draftId, { maxDailyBudget: d.maxDailyBudget });
@@ -248,8 +320,19 @@ async function launchFromChat(org, from, conv, actor) {
   }
 }
 
-/** WhatsApp Cloud API media download (two-step: id -> url -> bytes). */
-export async function downloadWaMedia(mediaId) {
+/**
+ * WhatsApp Cloud API media download (two-step: id -> url -> bytes). A photo
+ * that reached the Loopdesk number is fetched through Loopdesk instead:
+ *   GET {HUB_API_URL}/api/hub/tools/wayne-ads/whatsapp/media/:id  (purpose "whatsapp-media")
+ */
+export async function downloadWaMedia(mediaId, org = null) {
+  const hubId = org ? await hubBusinessFor(org.id) : null;
+  if (hubId) {
+    const res = await fetch(`${config.hub.apiUrl.replace(/\/$/, '')}/api/hub/tools/wayne-ads/whatsapp/media/${encodeURIComponent(mediaId)}`,
+      { headers: { authorization: `Bearer ${hubToolToken(hubId, 'whatsapp-media')}` } });
+    if (!res.ok) throw new Error(`Loopdesk media ${res.status}`);
+    return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: res.headers.get('content-type') || 'image/jpeg' };
+  }
   const h = { authorization: `Bearer ${config.whatsapp.accessToken}` };
   const meta = await (await fetch(`${config.meta.graphBase}/${config.meta.apiVersion}/${mediaId}`, { headers: h })).json();
   const res = await fetch(meta.url, { headers: h });

@@ -8,6 +8,10 @@ import { query, tx } from '../lib/db.js';
 import { AppError } from '../lib/errors.js';
 import { signUserToken } from '../lib/auth.js';
 import { logAction, setStatus } from '../actions/service.js';
+import { enqueue } from '../jobs/queues.js';
+import { parseWaMessage } from '../webhooks/whatsapp.js';
+import { startFromPost } from '../whatsapp-mode/conversation.js';
+import { totals } from '../reports/metrics.js';
 
 /**
  * Loopdesk hub connection (same pattern as Loyvexa):
@@ -131,4 +135,79 @@ hub.post('/sso/exchange', async (req, res) => {
   return res.json({ token: signUserToken(u), orgId: org.id, next });
 });
 
+/* ───────────── Loopdesk number: the owner's WhatsApp comes through the hub ─────────────
+ * Loopdesk owns the business's WhatsApp number (one number per client). It passes us the
+ * owner's ad-related messages (our buttons "draft:…" / "alert:…", and typed answers while
+ * an ad chat is open) and the delivery receipts of what we sent:
+ *   POST /api/hub/whatsapp/inbound   Bearer hub token, purpose "whatsapp-inbound"
+ *   { messages: [<Meta message, from = owner's digits>], statuses: [...] }  -> { ok, queued }
+ */
+async function hubOrg(req, purpose) {
+  const p = verifyHubToken(bearer(req), purpose);
+  await consumeJti(p);
+  const { rows: [org] } = await query("SELECT * FROM orgs WHERE hub_business_id = $1 AND type = 'business'", [String(p.sub)]);
+  if (!org) throw new AppError(404, 'not_found', 'This Loopdesk client has no Wayne Ads account yet');
+  if (org.hub_status === 'paused') throw new AppError(403, 'paused', 'Wayne Ads is paused for this business');
+  return org;
+}
 
+hub.post('/whatsapp/inbound', async (req, res) => {
+  let org;
+  try { org = await hubOrg(req, 'whatsapp-inbound'); } catch (e) { return res.status(e.status || 401).json({ error: e.message }); }
+  let queued = 0;
+  for (const raw of Array.isArray(req.body?.messages) ? req.body.messages : []) {
+    if (!raw || typeof raw !== 'object' || !raw.from) continue;
+    const m = parseWaMessage(raw);
+    m.from = String(m.from).replace(/\D/g, '');
+    if (m.id) {
+      const ins = await query('INSERT INTO webhook_events (id, source) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id', [`wa:${m.id}`, 'whatsapp']);
+      if (!ins.rows[0]) continue; // Loopdesk retried
+    }
+    await enqueue('whatsapp', 'inbound', { ...m, orgId: org.id }, { attempts: 2 });
+    queued++;
+  }
+  // statuses: receipts for our messages; nothing to do with them yet.
+  return res.json({ ok: true, queued });
+});
+
+/**
+ * The owner asked Loopdesk's WhatsApp assistant to turn an approved post / poster into an ad.
+ *   POST /api/hub/ads/from-post   purpose "ads-from-post"
+ *   { ownerPhone, text, headline?, offer?, imageUrl?, dailyBudget? }  -> { ok, draftId }
+ * We continue the chat with the owner ourselves (questions, preview, "Haan" to launch).
+ */
+const FromPostBody = z.object({
+  ownerPhone: z.string().min(10),
+  text: z.string().min(1).max(3000),
+  headline: z.string().max(200).nullish(),
+  offer: z.string().max(500).nullish(),
+  imageUrl: z.string().url().refine((u) => u.startsWith('https://') || process.env.NODE_ENV === 'test', 'imageUrl must be https').nullish(),
+  dailyBudget: z.number().positive().max(1_000_000).nullish(),
+});
+
+hub.post('/ads/from-post', async (req, res) => {
+  let org;
+  try { org = await hubOrg(req, 'ads-from-post'); } catch (e) { return res.status(e.status || 401).json({ error: e.message }); }
+  const r = FromPostBody.safeParse(req.body);
+  if (!r.success) return res.status(400).json({ error: 'Invalid body', detail: r.error.issues });
+  try {
+    const out = await startFromPost(org.id, r.data);
+    return res.json({ ok: true, draftId: String(out.draftId), asked: out.asked || null });
+  } catch (e) {
+    return res.status(e.status || 500).json({ error: e.status ? e.message : 'Ad draft could not be started', code: e.code || null });
+  }
+});
+
+/**
+ * Numbers for the owner's "is hafte ads ka kya result?" on Loopdesk WhatsApp.
+ *   GET /api/hub/ads/summary?days=7   purpose "ads-summary"
+ *   -> { days, spend, leads, cpl, won, activeCampaigns, currency }
+ */
+hub.get('/ads/summary', async (req, res) => {
+  let org;
+  try { org = await hubOrg(req, 'ads-summary'); } catch (e) { return res.status(e.status || 401).json({ error: e.message }); }
+  const days = Math.min(Math.max(Number(req.query.days) || 7, 1), 90);
+  const t = await totals(org.id, { days });
+  const { rows: [c] } = await query("SELECT COUNT(*)::int AS n FROM campaigns WHERE org_id = $1 AND status = 'ACTIVE'", [org.id]);
+  return res.json({ days, spend: t.spend, leads: t.leads, cpl: t.cpl, won: t.won, activeCampaigns: c?.n ?? 0, currency: 'INR' });
+});
