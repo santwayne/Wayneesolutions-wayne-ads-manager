@@ -12,20 +12,25 @@ whatsappWebhooks.get('/whatsapp', (req, res) => {
   return res.sendStatus(403);
 });
 
+/** One Meta message -> what handleInbound needs. Also used for messages Loopdesk passes on (hub/routes.js). */
+export function parseWaMessage(m) {
+  const msg = { id: m.id, from: m.from, type: m.type };
+  if (m.type === 'text') msg.text = m.text?.body;
+  if (m.type === 'interactive') { msg.buttonId = m.interactive?.button_reply?.id || m.interactive?.list_reply?.id; msg.text = m.interactive?.button_reply?.title; }
+  if (m.type === 'button') { msg.buttonId = m.button?.payload; msg.text = m.button?.text; }
+  if (m.type === 'location') msg.location = m.location;
+  if (m.type === 'image') { msg.image = m.image; msg.text = m.image?.caption; }
+  if (m.type === 'video') { msg.video = m.video; }
+  // Loopdesk without the raw message: just the text.
+  if (!m.type && typeof m.text === 'string') { msg.type = 'text'; msg.text = m.text; }
+  return msg;
+}
+
 export function parseWaMessages(body) {
   const out = [];
   for (const entry of body.entry || []) {
     for (const ch of entry.changes || []) {
-      for (const m of ch.value?.messages || []) {
-        const msg = { id: m.id, from: m.from, type: m.type };
-        if (m.type === 'text') msg.text = m.text?.body;
-        if (m.type === 'interactive') { msg.buttonId = m.interactive?.button_reply?.id || m.interactive?.list_reply?.id; msg.text = m.interactive?.button_reply?.title; }
-        if (m.type === 'button') { msg.buttonId = m.button?.payload; msg.text = m.button?.text; }
-        if (m.type === 'location') msg.location = m.location;
-        if (m.type === 'image') { msg.image = m.image; msg.text = m.image?.caption; }
-        if (m.type === 'video') { msg.video = m.video; }
-        out.push(msg);
-      }
+      for (const m of ch.value?.messages || []) out.push(parseWaMessage(m));
     }
   }
   return out;

@@ -85,6 +85,9 @@ export const config = {
   hub: {
     // Loopdesk hub (regularsplatform): same HUB_SECRET on both sides.
     secret: process.env.HUB_SECRET || '',
+    // Loopdesk's own address. When set, hub clients' WhatsApp goes out from the Loopdesk
+    // number through Loopdesk (notify/whatsapp.js) and replies come back via /api/hub/whatsapp/inbound.
+    apiUrl: process.env.HUB_API_URL || '',
     audience: process.env.HUB_AUDIENCE || 'wayne-ads',
     eventsUrl: process.env.HUB_EVENTS_URL || '',        // e.g. https://app.loopdeskai.wayneesolutions.com/api/v1/events
     eventsKey: process.env.HUB_EVENTS_KEY || '',        // rk_live_...
