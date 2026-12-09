@@ -25,10 +25,14 @@ export default function Settings() {
   const saveRule = run((r, enabled, threshold) => api('PUT', `/orgs/${orgId}/rules/${r.ruleType}`, { enabled, threshold }));
   if (!org) return null;
   const owner = org.role === 'owner';
+  const gBack = new URLSearchParams(window.location.search);
   return (
     <>
       <h1>Settings</h1>
       {msg && <p className="muted">{msg}</p>}{err && <p className="err">{err}</p>}
+      {/* Back from Google sign-in: say what happened (Dec 2026). */}
+      {gBack.get('google') === 'connected' && <p className="pill green" style={{ display: 'inline-block' }}>Google Ads connect ho gaya. Ab neeche "Account chuno" dabao.</p>}
+      {gBack.get('google') === 'error' && <p className="err">Google Ads connect nahi hua: {gBack.get('reason') || 'dobara try karein'}</p>}
       <div className="grid g2">
         <div className="card">
           <h2 style={{ marginTop: 0 }}>Autopilot aur paisa ki safety</h2>
