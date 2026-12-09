@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import { query, tx } from '../lib/db.js';
 import { AppError, badRequest, notFound, conflict } from '../lib/errors.js';
 import { encryptSecret, decryptSecret } from '../lib/crypto.js';
-import { requireAuth, requireOrg } from '../lib/auth.js';
+import { requireAuth, requireOrg, isAgencyMember, roleAtLeast } from '../lib/auth.js';
 import { ah, parse, actorOf } from '../routes/util.js';
 import { logAction } from '../actions/service.js';
 import { assertGoogleMutateAllowed, buildSearchCampaignOps, prepareGoogleCopy, validateGoogleDraft } from './builder.js';
@@ -121,23 +121,62 @@ export async function setGoogleCampaignStatus({ orgId, campaignId, status, actor
 // ---- Routes ----
 export const google = Router();
 
-google.get('/orgs/:orgId/google/login-url', requireOrg('owner'), (req, res) => {
+/** What is missing on the server for Google Ads (empty = ready). */
+export function googleSetupMissing(c = config.google) {
+  const missing = [];
+  if (!c.clientId) missing.push('GOOGLE_ADS_CLIENT_ID');
+  if (!c.clientSecret) missing.push('GOOGLE_ADS_CLIENT_SECRET');
+  if (!c.developerToken) missing.push('GOOGLE_ADS_DEVELOPER_TOKEN');
+  return missing;
+}
+
+/**
+ * The business owner, or the Wayne team (agency member) who runs the client's ads.
+ * Dec 2026: Google buttons were hidden for anyone who wasn't the business owner.
+ */
+const ownerOrAgency = (req, res, next) => requireOrg('viewer')(req, res, async (err) => {
+  if (err) return next(err);
+  try {
+    if (roleAtLeast(req.org.role, 'owner') || (await isAgencyMember(req.user.id))) return next();
+    return next(new AppError(403, 'forbidden', 'Google Ads sirf business owner ya Wayne team connect kar sakti hai'));
+  } catch (e) { return next(e); }
+});
+
+const callbackUrl = () => `${config.publicBaseUrl}/google/callback`;
+
+google.get('/orgs/:orgId/google/status', requireOrg('viewer'), ah(async (req, res) => {
+  const missing = googleSetupMissing();
+  const { rows: [conn] } = await query("SELECT id, created_at, login_customer_id FROM google_connections WHERE org_id = $1 AND status = 'active' ORDER BY id DESC LIMIT 1", [req.org.id]);
+  const { rows: accounts } = await query('SELECT id, customer_id, name, currency, last_synced_at FROM google_accounts WHERE org_id = $1 ORDER BY id', [req.org.id]);
+  const canConnect = roleAtLeast(req.org.role, 'owner') || (await isAgencyMember(req.user.id));
+  res.json({ configured: missing.length === 0, missing, redirectUri: callbackUrl(), connected: Boolean(conn), connectedAt: conn?.created_at || null, accounts, canConnect });
+}));
+
+google.get('/orgs/:orgId/google/login-url', ownerOrAgency, (req, res) => {
+  const missing = googleSetupMissing();
+  if (missing.length) throw new AppError(503, 'google_not_configured', `Google Ads server pe set nahi hai. .env me ye bharo: ${missing.join(', ')}`);
   const state = jwt.sign({ org: req.org.id, u: req.user.id, k: 'google' }, config.jwtSecret, { expiresIn: '10m' });
   const u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-  u.search = new URLSearchParams({ client_id: config.google.clientId, redirect_uri: `${config.publicBaseUrl}/google/callback`, response_type: 'code', scope: SCOPE, access_type: 'offline', prompt: 'consent', state }).toString();
+  u.search = new URLSearchParams({ client_id: config.google.clientId, redirect_uri: callbackUrl(), response_type: 'code', scope: SCOPE, access_type: 'offline', prompt: 'consent', include_granted_scopes: 'true', state }).toString();
   res.json({ url: u.toString() });
 });
 
+/** Back from Google. Every failure returns to Settings with a reason instead of a raw JSON error page. */
 export const googleCallback = ah(async (req, res) => {
-  let st; try { st = jwt.verify(String(req.query.state || ''), config.jwtSecret); } catch { throw badRequest('Link expire ho gaya'); }
+  let st; try { st = jwt.verify(String(req.query.state || ''), config.jwtSecret); } catch { st = null; }
+  const back = (org, params) => res.redirect(`${config.appUrl}${org ? `/orgs/${org}/settings` : '/'}?${new URLSearchParams(params)}`);
+  if (!st || st.k !== 'google') return back(null, { google: 'error', reason: 'Link expire ho gaya, dobara connect karein' });
+  if (req.query.error) return back(st.org, { google: 'error', reason: req.query.error === 'access_denied' ? 'Google pe permission nahi di gayi' : String(req.query.error) });
   const r = await gfetch('https://oauth2.googleapis.com/token', {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ code: String(req.query.code || ''), client_id: config.google.clientId, client_secret: config.google.clientSecret, redirect_uri: `${config.publicBaseUrl}/google/callback`, grant_type: 'authorization_code' }),
+    body: new URLSearchParams({ code: String(req.query.code || ''), client_id: config.google.clientId, client_secret: config.google.clientSecret, redirect_uri: callbackUrl(), grant_type: 'authorization_code' }),
   });
-  const j = await r.json();
-  if (!j.refresh_token) throw badRequest('Google ne refresh token nahi diya — dobara connect karein');
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) return back(st.org, { google: 'error', reason: j.error_description || j.error || `Google token error ${r.status}` });
+  if (!j.refresh_token) return back(st.org, { google: 'error', reason: 'Google ne refresh token nahi diya. myaccount.google.com/permissions se app hata ke dobara connect karein' });
+  await query("UPDATE google_connections SET status = 'replaced' WHERE org_id = $1 AND status = 'active'", [st.org]);
   await query('INSERT INTO google_connections (org_id, refresh_token_enc) VALUES ($1,$2)', [st.org, await encryptSecret(j.refresh_token)]);
-  res.redirect(`${config.appUrl}/orgs/${st.org}/settings?google=connected`);
+  return back(st.org, { google: 'connected' });
 });
 
 async function latestConn(orgId) {
@@ -146,14 +185,43 @@ async function latestConn(orgId) {
   return c;
 }
 
-google.get('/orgs/:orgId/google/customers', requireOrg('owner'), ah(async (req, res) => {
-  const conn = await latestConn(req.org.id);
+/**
+ * Ad accounts the connected Google login can use, with names. A manager (MCC) account is listed with
+ * its client accounts, each carrying the manager id needed as login-customer-id (without it Google
+ * refuses client accounts reached through an MCC — one reason connecting "didn't work").
+ */
+export async function listGoogleCustomers(conn) {
   const j = await gads(conn, 'GET', 'customers:listAccessibleCustomers');
-  res.json((j.resourceNames || []).map((r) => r.split('/')[1]));
+  const ids = (j.resourceNames || []).map((r) => r.split('/')[1]);
+  const out = [];
+  for (const id of ids) {
+    try {
+      const [row] = await searchAll({ ...conn, login_customer_id: id }, id, 'SELECT customer.id, customer.descriptive_name, customer.manager, customer.currency_code FROM customer');
+      const c = row?.customer || {};
+      if (!c.manager) { out.push({ id, name: c.descriptiveName || null, manager: false, loginCustomerId: null }); continue; }
+      out.push({ id, name: c.descriptiveName || null, manager: true, loginCustomerId: null });
+      const kids = await searchAll({ ...conn, login_customer_id: id }, id,
+        'SELECT customer_client.id, customer_client.descriptive_name, customer_client.manager, customer_client.status FROM customer_client WHERE customer_client.level = 1');
+      for (const k of kids) {
+        const cc = k.customerClient || {};
+        if (cc.manager || (cc.status && cc.status !== 'ENABLED')) continue;
+        out.push({ id: String(cc.id), name: cc.descriptiveName || null, manager: false, loginCustomerId: id, via: c.descriptiveName || id });
+      }
+    } catch (e) {
+      out.push({ id, name: null, manager: false, loginCustomerId: null, error: e.message });
+    }
+  }
+  const seen = new Set();
+  return out.filter((c) => (seen.has(`${c.id}:${c.loginCustomerId}`) ? false : seen.add(`${c.id}:${c.loginCustomerId}`)));
+}
+
+google.get('/orgs/:orgId/google/customers', ownerOrAgency, ah(async (req, res) => {
+  res.json(await listGoogleCustomers(await latestConn(req.org.id)));
 }));
 
-google.post('/orgs/:orgId/google/accounts', requireOrg('owner'), ah(async (req, res) => {
-  const b = parse(z.object({ customerId: z.string().regex(/^\d{10}$/), loginCustomerId: z.string().regex(/^\d{10}$/).optional() }), req.body);
+google.post('/orgs/:orgId/google/accounts', ownerOrAgency, ah(async (req, res) => {
+  const digits = (v) => (typeof v === 'string' ? v.replace(/\D/g, '') : v);
+  const b = parse(z.object({ customerId: z.preprocess(digits, z.string().regex(/^\d{10}$/, 'Customer ID 10 digits ka hota hai (123-456-7890)')), loginCustomerId: z.preprocess(digits, z.string().regex(/^\d{10}$/)).optional().nullable() }), req.body);
   const conn = await latestConn(req.org.id);
   if (b.loginCustomerId) await query('UPDATE google_connections SET login_customer_id = $2 WHERE id = $1', [conn.id, b.loginCustomerId]);
   const info = await searchAll({ ...conn, login_customer_id: b.loginCustomerId || conn.login_customer_id }, b.customerId, 'SELECT customer.descriptive_name, customer.currency_code FROM customer');

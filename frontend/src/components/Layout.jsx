@@ -39,6 +39,8 @@ export default function Layout() {
           </nav>
           <div className="topbar-right">
             {org && <span className="org" title={org.name}>{org.name}</span>}
+            {/* Settings always visible on the right too (Google / Meta connect lives there). */}
+            {org && <NavLink to={`/orgs/${orgId}/settings`} className="gear">Settings</NavLink>}
             <a href="#" className="logout" title={me?.user?.name || ''} onClick={(e) => { e.preventDefault(); setToken(null); nav('/login'); }}>Log out</a>
           </div>
         </div>
