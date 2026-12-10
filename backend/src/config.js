@@ -89,7 +89,7 @@ export const config = {
     // number through Loopdesk (notify/whatsapp.js) and replies come back via /api/hub/whatsapp/inbound.
     apiUrl: process.env.HUB_API_URL || '',
     audience: process.env.HUB_AUDIENCE || 'wayne-ads',
-    eventsUrl: process.env.HUB_EVENTS_URL || '',        // e.g. https://app.loopdeskai.wayneesolutions.com/api/v1/events
+    eventsUrl: process.env.HUB_EVENTS_URL || '',        // e.g. https://portal.loopdeskai.com/api/v1/events
     eventsKey: process.env.HUB_EVENTS_KEY || '',        // rk_live_...
     agencyOrgId: Number(process.env.WAYNE_AGENCY_ORG_ID || 0) || null,
   },

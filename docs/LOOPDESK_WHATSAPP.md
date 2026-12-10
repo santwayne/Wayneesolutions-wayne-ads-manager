@@ -12,6 +12,6 @@ Rule: one client = one WhatsApp number. A Loopdesk client's owner talks to Wayne
 Sab tokens: HS256 with the same `HUB_SECRET` (= `HUB_SECRET_WAYNE_ADS` on Loopdesk). Hub → us: iss `regulars-hub`, aud `wayne-ads`. Us → hub: iss `wayne-ads`, aud `regulars-hub`. Single use, 2 minutes.
 
 ## Deploy
-- `.env` mein `HUB_API_URL=https://app.loopdeskai.wayneesolutions.com` daalo, restart.
+- `.env` mein `HUB_API_URL=https://portal.loopdeskai.com` daalo, restart.
 - Meta app (loopdeskai) ka WhatsApp webhook sirf Loopdesk pe rahe. Wayne Ads pe Loopdesk number ka webhook **mat** lagao.
 - 4 templates Loopdesk ke WhatsApp account mein approve hone chahiye (Loopdesk Admin → WhatsApp templates se submit hote hain).
