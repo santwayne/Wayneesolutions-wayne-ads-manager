@@ -139,6 +139,21 @@ test('approved Loopdesk post -> ad draft with its picture and words -> questions
   assert.equal(prev.message.interactive.action.buttons[0].reply.id, `draft:${r.body.draftId}:launch`);
 });
 
+test('Loopdesk sends the business pin: the location is not asked, the area shows on the draft', async () => {
+  hubCalls.length = 0;
+  const r = await api('POST', '/api/hub/ads/from-post', {
+    ownerPhone: `+${OWNER}`, text: 'Diwali offer: 15% off on every shoot.', headline: 'Diwali 15% off', imageUrl: 'https://loopdesk.test/api/media/offers/m1.jpg', dailyBudget: 300,
+    location: { lat: 30.8901, lng: 75.8302, label: 'Model Town, Ludhiana' },
+  }, 'ads-from-post');
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const { rows: [d] } = await query('SELECT data FROM wizard_drafts WHERE id = $1', [r.body.draftId]);
+  assert.deepEqual(d.data.location, { lat: 30.8901, lng: 75.8302, label: 'Model Town, Ludhiana' });
+  assert.equal(d.data.area, 'Model Town, Ludhiana');
+  const call = hubCalls[hubCalls.length - 1];
+  assert.match(call.body.message.text.body, /Leads kaise chahiye/);
+  assert.doesNotMatch(call.body.message.text.body, /location pin/);
+});
+
 test("outside the owner's 24h window Loopdesk says so up front and we send the approved template", async () => {
   hubCalls.length = 0;
   hubReply = (b) => (b.message.type === 'template'

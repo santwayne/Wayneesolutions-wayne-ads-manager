@@ -143,7 +143,10 @@ export function setUrlFetch(fn) { urlFetch = fn; } // tests
  * The ad starts from that post: its picture and words, the owner's budget if
  * they gave one. We then ask what is still missing (lead type, location pin),
  * show the preview, and nothing goes live without "Haan" (same as WhatsApp Mode).
- *   p: { ownerPhone, text, headline?, offer?, imageUrl?, dailyBudget? }
+ *   p: { ownerPhone, text, headline?, offer?, imageUrl?, videoUrl?, dailyBudget?, area?, location? }
+ * Dec 2026: Loopdesk sends the area the owner named ("iska ad chalao ₹500 Model Town")
+ * and/or the business's own pin, and the video of an AI video post, so only the
+ * lead type is left to ask. The preview shows the area, so a wrong one is caught before Haan.
  */
 export async function startFromPost(orgId, p) {
   const org = await orgById(orgId);
@@ -167,8 +170,23 @@ export async function startFromPost(orgId, p) {
       media.push({ type: 'image', ...qa, ...up, url: up.url || p.imageUrl, mimeType: r.headers.get('content-type') || 'image/png', source: 'loopdesk_post' });
     } catch (e) { logger.error({ err: e.message }, 'post image for ad failed'); }
   }
+  // A video needs a cover picture (Meta rule): the post's picture (Loopdesk sends the video's frame as imageUrl).
+  const cover = media.find((m) => m.type === 'image');
+  if (p.videoUrl && cover) {
+    try {
+      const up = await uploadMedia(acc, { type: 'video', fileUrl: p.videoUrl, name: `${org.name} video` });
+      // The video leads (AI Video Studio Reels are 9:16, ~15 s); the picture stays as its cover and a second creative.
+      media.unshift({ type: 'video', ...up, url: p.videoUrl, mimeType: 'video/mp4', thumbnailHash: cover.imageHash || null, thumbnailUrl: cover.url || p.imageUrl, width: 1080, height: 1920, durationSec: 15, source: 'loopdesk_post' });
+    } catch (e) { logger.error({ err: e.message }, 'post video for ad failed'); }
+  }
+  // Where: the area the owner named (geocoded), else the business's own pin from Loopdesk.
+  const area = String(p.area || '').trim() || null;
+  const named = area ? await geocode(area) : null;
+  const pin = p.location && Number.isFinite(p.location.lat) && Number.isFinite(p.location.lng)
+    ? { lat: p.location.lat, lng: p.location.lng, label: p.location.label || area || org.name } : null;
+  const location = named || pin;
   const data = {
-    sector: acc.sector_template || 'other', businessName: org.name, area: null, location: null,
+    sector: acc.sector_template || 'other', businessName: org.name, area: area || location?.label || null, location,
     offer: String(p.offer || headline || text.split('\n')[0] || '').slice(0, 200),
     goal: t.defaultGoal, language: t.language,
     dailyBudget: budget || t.recommendedDailyBudget, maxDailyBudget: budget,
@@ -178,7 +196,7 @@ export async function startFromPost(orgId, p) {
     fromPost: true,
   };
   const draft = await createDraft(org.id, { adAccountId: acc.id, channel: 'whatsapp', data });
-  await logAction({ orgId: org.id, who: 'system:hub', source: 'system', what: 'ai_decision', after: { step: 'ad_from_loopdesk_post', draftId: draft.id, hasImage: !!media.length, budget } });
+  await logAction({ orgId: org.id, who: 'system:hub', source: 'system', what: 'ai_decision', after: { step: 'ad_from_loopdesk_post', draftId: draft.id, hasImage: media.some((m) => m.type === 'image'), hasVideo: media.some((m) => m.type === 'video'), budget, area, located: named ? 'area' : pin ? 'business_pin' : null } });
   await saveConv(from, { state: 'collecting', draft_id: draft.id, followups_asked: 0 });
   await enqueue('whatsapp', 'followup-timeout', { waNumber: from, draftId: draft.id }, { delay: FOLLOWUP_TIMEOUT_MS, jobId: `wa-timeout-${draft.id}` });
   // The offer and picture are known; ask only the lead type and location.

@@ -173,7 +173,9 @@ hub.post('/whatsapp/inbound', async (req, res) => {
 /**
  * The owner asked Loopdesk's WhatsApp assistant to turn an approved post / poster into an ad.
  *   POST /api/hub/ads/from-post   purpose "ads-from-post"
- *   { ownerPhone, text, headline?, offer?, imageUrl?, dailyBudget? }  -> { ok, draftId }
+ *   { ownerPhone, text, headline?, offer?, imageUrl?, videoUrl?, dailyBudget?, area?, location? }  -> { ok, draftId }
+ *   area: the area the owner named ("Model Town Ludhiana", geocoded here); location: the
+ *   business's own pin from Loopdesk (Brand & connections). Either one = the pin isn't asked.
  * We continue the chat with the owner ourselves (questions, preview, "Haan" to launch).
  */
 const FromPostBody = z.object({
@@ -183,6 +185,9 @@ const FromPostBody = z.object({
   offer: z.string().max(500).nullish(),
   imageUrl: z.string().url().refine((u) => u.startsWith('https://') || process.env.NODE_ENV === 'test', 'imageUrl must be https').nullish(),
   dailyBudget: z.number().positive().max(1_000_000).nullish(),
+  videoUrl: z.string().url().refine((u) => u.startsWith('https://') || process.env.NODE_ENV === 'test', 'videoUrl must be https').nullish(),
+  area: z.string().trim().max(120).nullish(),
+  location: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), label: z.string().max(200).nullish() }).nullish(),
 });
 
 hub.post('/ads/from-post', async (req, res) => {
